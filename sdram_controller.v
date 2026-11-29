@@ -1,316 +1,101 @@
-`timescale 1ns/1ps
-
-module sdram_controller #(
-    parameter ADDR_WIDTH = 8,
-    parameter DATA_WIDTH = 16
+// ===========================================================
+// SIMPLE SDRAM CONTROLLER  (states only)
+// Not included yet: refresh and start-up sequence
+//
+// Chip: 2 banks x 16 rows x 16 columns x 8-bit words
+// CPU address (9 bits) = { bank[8], row[7:4], col[3:0] }
+// ===========================================================
+module sdram #(
+    parameter tRCD = 2,      // ACTIVE    -> READ/WRITE (clocks)
+    parameter CL   = 2,      // READ      -> data       (clocks)
+    parameter tWR  = 2,      // WRITE     -> PRECHARGE  (clocks)
+    parameter tRP  = 2       // PRECHARGE -> next ACTIVE (clocks)
 )(
-    input  wire                  clk,
-    input  wire                  reset_n,
-
-    // User interface
-    input  wire                  write_req,
-    input  wire                  read_req,
-    input  wire [ADDR_WIDTH-1:0] address,
-    input  wire [DATA_WIDTH-1:0] write_data,
-
-    output reg  [DATA_WIDTH-1:0] read_data,
-    output reg                   read_valid,
-    output reg                   busy,
-
-    // SDRAM interface
-    output reg                   sdram_cs_n,
-    output reg                   sdram_ras_n,
-    output reg                   sdram_cas_n,
-    output reg                   sdram_we_n,
-    output reg  [3:0]             sdram_addr,
-    inout  wire [DATA_WIDTH-1:0]  sdram_dq,
-    output reg                   sdram_cke
+    input        clk,
+    input        rst_n,
+    // ---- CPU side ----
+    input        req,        // CPU has a request (hold until ack)
+    input        we,         // 1 = write, 0 = read
+    input  [8:0] addr,
+    input  [7:0] wdata,
+    output       ack,        // controller accepted the request
+    output reg   done,       // finished (read data valid / write issued)
+    output reg [7:0] rdata,
+    // ---- SDRAM side ----
+    output       cs_n, ras_n, cas_n, we_n,   // 4 command wires
+    output       ba,                         // bank address (1 bit)
+    output [3:0] a,                          // row or column number
+    inout  [7:0] dq                          // data wires
 );
 
-    // =========================================================
-    // FSM STATES
-    // =========================================================
+    // ---------- 1. States and storage ----------
+    localparam IDLE = 0, ACT = 1, RD = 2, WR = 3, CAP = 4, PRE = 5, WAIT = 6;
 
-    localparam ST_INIT      = 4'd0;
-    localparam ST_IDLE      = 4'd1;
-    localparam ST_ACTIVATE  = 4'd2;
-    localparam ST_WRITE     = 4'd3;
-    localparam ST_READ_CMD  = 4'd4;
-    localparam ST_READ_WAIT = 4'd5;
-    localparam ST_READ_DATA = 4'd6;
-    localparam ST_REFRESH   = 4'd7;
+    reg [2:0] state, ret_state;   // state = now, ret_state = go here after WAIT
+    reg [3:0] cnt;                // clocks left to wait
 
-    reg [3:0] state;
+    // saved copy of the CPU request
+    reg        we_l, bank_l;
+    reg [3:0]  row_l, col_l;
+    reg [7:0]  wdata_l;
 
-    // =========================================================
-    // TRANSACTION REGISTERS
-    // =========================================================
+    // ---------- 2. Next state (every clock) ----------
+    always @(posedge clk) begin
+        if (!rst_n) state <= IDLE;
+        else case (state)
+            IDLE: if (req) state <= ACT;
 
-    reg [ADDR_WIDTH-1:0]  saved_address;
-    reg [DATA_WIDTH-1:0]  saved_write_data;
-    reg                   saved_is_write;
+            ACT : begin state <= WAIT; ret_state <= we_l ? WR : RD; cnt <= tRCD-2; end
+            RD  : begin state <= WAIT; ret_state <= CAP;            cnt <= CL-2;   end
+            CAP : state <= PRE;
+            WR  : begin state <= WAIT; ret_state <= PRE;            cnt <= tWR-2;  end
+            PRE : begin state <= WAIT; ret_state <= IDLE;           cnt <= tRP-2;  end
 
-    reg [3:0] init_count;
-    reg [7:0] refresh_count;
+            WAIT: if (cnt == 0) state <= ret_state;
+                  else          cnt   <= cnt - 1;
 
-    // =========================================================
-    // SDRAM DATA BUS
-    // =========================================================
-
-    reg [DATA_WIDTH-1:0] dq_out;
-    reg                  dq_oe;
-
-    assign sdram_dq = dq_oe ? dq_out : {DATA_WIDTH{1'bz}};
-
-    // =========================================================
-    // SDRAM COMMAND OUTPUTS
-    // =========================================================
-
-    always @(*) begin
-
-        // Default = NOP
-        sdram_cs_n  = 1'b0;
-        sdram_ras_n = 1'b1;
-        sdram_cas_n = 1'b1;
-        sdram_we_n  = 1'b1;
-
-        sdram_addr  = 4'd0;
-        sdram_cke   = 1'b1;
-
-        // Busy except in IDLE
-        if (state == ST_IDLE)
-            busy = 1'b0;
-        else
-            busy = 1'b1;
-
-        case (state)
-
-            ST_ACTIVATE: begin
-
-                // ACTIVE command
-                sdram_ras_n = 1'b0;
-                sdram_addr  = saved_address[7:4];
-
-            end
-
-            ST_WRITE: begin
-
-                // WRITE command
-                sdram_cas_n = 1'b0;
-                sdram_we_n  = 1'b0;
-                sdram_addr  = saved_address[3:0];
-
-            end
-
-            ST_READ_CMD: begin
-
-                // READ command
-                sdram_cas_n = 1'b0;
-                sdram_we_n  = 1'b1;
-                sdram_addr  = saved_address[3:0];
-
-            end
-
-            ST_REFRESH: begin
-
-                // AUTO REFRESH command
-                sdram_ras_n = 1'b0;
-                sdram_cas_n = 1'b0;
-                sdram_we_n  = 1'b1;
-
-            end
-
-            default: begin
-
-                // NOP
-
-            end
-
+            default: state <= IDLE;
         endcase
-
     end
 
-    // =========================================================
-    // SDRAM DATA OUTPUT
-    // =========================================================
+    // ---------- 3. Command wires (decided by the state) ----------
+    localparam [3:0] NOP       = 4'b0111,
+                     ACTIVE    = 4'b0011,
+                     READ      = 4'b0101,
+                     WRITE     = 4'b0100,
+                     PRECHARGE = 4'b0010;
 
+    reg [3:0] cmd;
     always @(*) begin
-
-        dq_out = saved_write_data;
-
-        if (state == ST_WRITE)
-            dq_oe = 1'b1;
-        else
-            dq_oe = 1'b0;
-
+        cmd = NOP;                       // default: do nothing
+        case (state)
+            ACT: cmd = ACTIVE;
+            RD : cmd = READ;
+            WR : cmd = WRITE;
+            PRE: cmd = PRECHARGE;
+        endcase
     end
 
-    // =========================================================
-    // CONTROLLER FSM
-    // =========================================================
+    assign {cs_n, ras_n, cas_n, we_n} = cmd;
 
-    always @(posedge clk or negedge reset_n) begin
+    // ---------- 4. CPU side ----------
+    assign ack = (state == IDLE) && req;       // accept only when free
 
-        if (!reset_n) begin
-
-            state            <= ST_INIT;
-
-            saved_address    <= 8'd0;
-            saved_write_data <= 16'd0;
-            saved_is_write   <= 1'b0;
-
-            read_data        <= 16'd0;
-            read_valid       <= 1'b0;
-
-            init_count       <= 4'd0;
-            refresh_count    <= 8'd0;
-
+    always @(posedge clk) begin
+        if (ack) begin                         // save our own copy of the request
+            we_l    <= we;
+            bank_l  <= addr[8];
+            row_l   <= addr[7:4];
+            col_l   <= addr[3:0];
+            wdata_l <= wdata;
         end
-        else begin
-
-            // Default
-            read_valid <= 1'b0;
-
-            case (state)
-
-                // =================================================
-                // INITIALIZATION
-                // =================================================
-
-                ST_INIT: begin
-
-                    if (init_count == 4'd5) begin
-
-                        state         <= ST_IDLE;
-                        refresh_count <= 8'd0;
-
-                    end
-                    else begin
-
-                        init_count <= init_count + 1'b1;
-
-                    end
-
-                end
-
-                // =================================================
-                // IDLE
-                // =================================================
-
-                ST_IDLE: begin
-
-                    if (write_req) begin
-
-                        saved_address    <= address;
-                        saved_write_data <= write_data;
-                        saved_is_write   <= 1'b1;
-
-                        refresh_count <= 8'd0;
-
-                        state <= ST_ACTIVATE;
-
-                    end
-                    else if (read_req) begin
-
-                        saved_address  <= address;
-                        saved_is_write <= 1'b0;
-
-                        refresh_count <= 8'd0;
-
-                        state <= ST_ACTIVATE;
-
-                    end
-                    else if (refresh_count == 8'd9) begin
-
-                        refresh_count <= 8'd0;
-
-                        state <= ST_REFRESH;
-
-                    end
-                    else begin
-
-                        refresh_count <= refresh_count + 1'b1;
-
-                    end
-
-                end
-
-                // =================================================
-                // ACTIVATE
-                // =================================================
-
-                ST_ACTIVATE: begin
-
-                    if (saved_is_write)
-                        state <= ST_WRITE;
-                    else
-                        state <= ST_READ_CMD;
-
-                end
-
-                // =================================================
-                // WRITE
-                // =================================================
-
-                ST_WRITE: begin
-
-                    state <= ST_IDLE;
-
-                end
-
-                // =================================================
-                // READ COMMAND
-                // =================================================
-
-                ST_READ_CMD: begin
-
-                    state <= ST_READ_WAIT;
-
-                end
-
-                // =================================================
-                // READ WAIT
-                // =================================================
-
-                ST_READ_WAIT: begin
-
-                    state <= ST_READ_DATA;
-
-                end
-
-                // =================================================
-                // READ DATA
-                // =================================================
-
-                ST_READ_DATA: begin
-
-                    read_data  <= sdram_dq;
-                    read_valid <= 1'b1;
-
-                    state <= ST_IDLE;
-
-                end
-
-                // =================================================
-                // REFRESH
-                // =================================================
-
-                ST_REFRESH: begin
-
-                    state <= ST_IDLE;
-
-                end
-
-                default: begin
-
-                    state <= ST_INIT;
-
-                end
-
-            endcase
-
-        end
-
+        done <= (state == WR) || (state == CAP);   // tell the CPU we are finished
+        if (state == CAP) rdata <= dq;             // take the read data from the chip
     end
+
+    // ---------- 5. SDRAM address and data wires ----------
+    assign ba = bank_l;
+    assign a  = (state == ACT) ? row_l : col_l;     // row in ACT, column in RD/WR
+    assign dq = (state == WR)  ? wdata_l : 8'bz;    // drive data only in WR
 
 endmodule
