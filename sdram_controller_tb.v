@@ -1,475 +1,180 @@
+// ===========================================================
+// TESTBENCH for sdram_simple.v
+//
+// The testbench plays the CPU:
+//   1. writes 3 words
+//   2. reads them back and checks the values
+// It also prints what the SDRAM chip sees on every clock,
+// so you can match it with the tables we made.
+//
+// The tiny SDRAM model (sdram_mini) is at the bottom of this file.
+// ===========================================================
 `timescale 1ns/1ps
+module tb_simple;
 
-module sdram_controller_tb;
+    // ---------- signals ----------
+    reg        clk = 0, rst_n = 0;
+    reg        req = 0, we = 0;
+    reg  [8:0] addr = 0;
+    reg  [7:0] wdata = 0;
+    wire       ack, done;
+    wire [7:0] rdata;
 
-    parameter ADDR_WIDTH = 8;
-    parameter DATA_WIDTH = 16;
+    wire       cs_n, ras_n, cas_n, we_n, ba;
+    wire [3:0] a;
+    wire [7:0] dq;
 
-    // =========================================================
-    // CLOCK / RESET
-    // =========================================================
+    always #5 clk = ~clk;              // clock period 10 ns (100 MHz)
 
-    reg clk;
-    reg reset_n;
-
-    // =========================================================
-    // USER INTERFACE
-    // =========================================================
-
-    reg                   write_req;
-    reg                   read_req;
-    reg  [ADDR_WIDTH-1:0] address;
-    reg  [DATA_WIDTH-1:0] write_data;
-
-    wire [DATA_WIDTH-1:0] read_data;
-    wire                  read_valid;
-    wire                  busy;
-
-    // =========================================================
-    // SDRAM INTERFACE
-    // =========================================================
-
-    wire                  sdram_cs_n;
-    wire                  sdram_ras_n;
-    wire                  sdram_cas_n;
-    wire                  sdram_we_n;
-    wire [3:0]            sdram_addr;
-    wire [DATA_WIDTH-1:0] sdram_dq;
-    wire                  sdram_cke;
-
-    // =========================================================
-    // BEHAVIORAL SDRAM MEMORY
-    // =========================================================
-
-    reg [DATA_WIDTH-1:0] memory [0:255];
-
-    reg [3:0] active_row;
-
-    reg [DATA_WIDTH-1:0] sdram_dq_reg;
-    reg                  sdram_dq_oe;
-
-    assign sdram_dq =
-        sdram_dq_oe ? sdram_dq_reg :
-        {DATA_WIDTH{1'bz}};
-
-    // =========================================================
-    // TEST VARIABLES
-    // =========================================================
-
-    integer i;
-    integer error_count;
-    integer write_count;
-    integer read_count;
-
-    // =========================================================
-    // DUT
-    // =========================================================
-
-    sdram_controller #(
-        .ADDR_WIDTH(ADDR_WIDTH),
-        .DATA_WIDTH(DATA_WIDTH)
-    ) dut (
-        .clk        (clk),
-        .reset_n    (reset_n),
-
-        .write_req  (write_req),
-        .read_req   (read_req),
-        .address    (address),
-        .write_data (write_data),
-
-        .read_data  (read_data),
-        .read_valid (read_valid),
-        .busy        (busy),
-
-        .sdram_cs_n  (sdram_cs_n),
-        .sdram_ras_n (sdram_ras_n),
-        .sdram_cas_n (sdram_cas_n),
-        .sdram_we_n  (sdram_we_n),
-        .sdram_addr  (sdram_addr),
-        .sdram_dq    (sdram_dq),
-        .sdram_cke   (sdram_cke)
+    // ---------- the controller and the chip ----------
+    sdram_simple dut (
+        .clk(clk), .rst_n(rst_n),
+        .req(req), .we(we), .addr(addr), .wdata(wdata),
+        .ack(ack), .done(done), .rdata(rdata),
+        .cs_n(cs_n), .ras_n(ras_n), .cas_n(cas_n), .we_n(we_n),
+        .ba(ba), .a(a), .dq(dq)
     );
 
-    // =========================================================
-    // CLOCK
-    // =========================================================
+    sdram_mini mem (
+        .clk(clk), .cs_n(cs_n), .ras_n(ras_n), .cas_n(cas_n), .we_n(we_n),
+        .ba(ba), .a(a), .dq(dq)
+    );
 
-    always #5 clk = ~clk;
-
-    // =========================================================
-    // SDRAM BEHAVIORAL MODEL
-    // =========================================================
-    //
-    // IMPORTANT:
-    // During a READ, the SDRAM keeps driving the data bus.
-    // It does NOT release the bus immediately.
-    //
-    // The controller needs time to sample the returned data.
-    // =========================================================
-
-    always @(negedge clk) begin
-
-        if (!reset_n) begin
-
-            sdram_dq_oe  = 1'b0;
-            sdram_dq_reg = 16'd0;
-
-        end
-        else begin
-
-            // -------------------------------------------------
-            // ACTIVE COMMAND
-            // -------------------------------------------------
-
-            if (!sdram_cs_n &&
-                !sdram_ras_n &&
-                 sdram_cas_n &&
-                 sdram_we_n) begin
-
-                active_row = sdram_addr;
-
-                $display(
-                    "[SDRAM] ACTIVATE Row=%0d Time=%0t",
-                    active_row,
-                    $time
-                );
-
-            end
-
-            // -------------------------------------------------
-            // WRITE COMMAND
-            // -------------------------------------------------
-
-            if (!sdram_cs_n &&
-                 sdram_ras_n &&
-                !sdram_cas_n &&
-                !sdram_we_n) begin
-
-                memory[{active_row, sdram_addr}] = sdram_dq;
-
-                $display(
-                    "[SDRAM] WRITE Address=%0d Data=%0d Time=%0t",
-                    {active_row, sdram_addr},
-                    sdram_dq,
-                    $time
-                );
-
-                // Release bus after WRITE
-                sdram_dq_oe = 1'b0;
-
-            end
-
-            // -------------------------------------------------
-            // READ COMMAND
-            // -------------------------------------------------
-
-            if (!sdram_cs_n &&
-                 sdram_ras_n &&
-                !sdram_cas_n &&
-                 sdram_we_n) begin
-
-                // Put requested memory value onto SDRAM bus
-                sdram_dq_reg =
-                    memory[{active_row, sdram_addr}];
-
-                // Keep driving the bus
-                sdram_dq_oe = 1'b1;
-
-                $display(
-                    "[SDRAM] READ Address=%0d Data=%0d Time=%0t",
-                    {active_row, sdram_addr},
-                    memory[{active_row, sdram_addr}],
-                    $time
-                );
-
-            end
-
-            // -------------------------------------------------
-            // REFRESH COMMAND
-            // -------------------------------------------------
-
-            if (!sdram_cs_n &&
-                !sdram_ras_n &&
-                !sdram_cas_n &&
-                 sdram_we_n) begin
-
-                $display(
-                    "[SDRAM] REFRESH Time=%0t",
-                    $time
-                );
-
-            end
-
-        end
-
-    end
-
-    // =========================================================
-    // WRITE TASK
-    // =========================================================
-
-    task do_write;
-
-        input [ADDR_WIDTH-1:0] addr;
-        input [DATA_WIDTH-1:0] data;
-
+    // ---------- CPU tasks ----------
+    // Keep req high until the controller says ack, then wait for done.
+    task cpu_write;
+        input [8:0] ad;
+        input [7:0] d;
         begin
-
-            while (busy)
-                @(posedge clk);
-
-            @(negedge clk);
-
-            address    = addr;
-            write_data = data;
-            write_req  = 1'b1;
-
-            $display("");
-            $display(
-                "[TEST] WRITE Request Address=%0d Data=%0d",
-                addr,
-                data
-            );
-
-            @(negedge clk);
-
-            write_req = 1'b0;
-
-            write_count = write_count + 1;
-
-            while (busy)
-                @(posedge clk);
-
+            $display("\nCPU: WRITE 0x%h to address %0d  (bank %0d, row %0d, column %0d)",
+                     d, ad, ad[8], ad[7:4], ad[3:0]);
+            req <= 1; we <= 1; addr <= ad; wdata <= d;
+            @(posedge clk);
+            while (!ack) @(posedge clk);
+            req <= 0;
+            while (!done) @(posedge clk);
         end
-
     endtask
 
-    // =========================================================
-    // READ TASK
-    // =========================================================
+    integer errors = 0;
 
-    task do_read;
-
-        input [ADDR_WIDTH-1:0] addr;
-        input [DATA_WIDTH-1:0] expected;
-
+    task cpu_read;
+        input [8:0] ad;
+        input [7:0] exp_d;             // value we expect to get back
         begin
-
-            while (busy)
-                @(posedge clk);
-
-            @(negedge clk);
-
-            address  = addr;
-            read_req = 1'b1;
-
-            $display("");
-            $display(
-                "[TEST] READ Request Address=%0d Expected=%0d",
-                addr,
-                expected
-            );
-
-            @(negedge clk);
-
-            read_req = 1'b0;
-
-            // Wait until controller says data is valid
-            while (!read_valid)
-                @(posedge clk);
-
-            #1;
-
-            read_count = read_count + 1;
-
-            if (read_data === expected) begin
-
-                $display(
-                    "[PASS] READ Address=%0d Data=%0d",
-                    addr,
-                    read_data
-                );
-
-            end
+            $display("\nCPU: READ address %0d  (bank %0d, row %0d, column %0d)",
+                     ad, ad[8], ad[7:4], ad[3:0]);
+            req <= 1; we <= 0; addr <= ad;
+            @(posedge clk);
+            while (!ack) @(posedge clk);
+            req <= 0;
+            while (!done) @(posedge clk);
+            if (rdata === exp_d)
+                $display("PASS: got 0x%h", rdata);
             else begin
-
-                $display(
-                    "[ERROR] READ Address=%0d Expected=%0d Got=%0d",
-                    addr,
-                    expected,
-                    read_data
-                );
-
-                error_count = error_count + 1;
-
+                errors = errors + 1;
+                $display("FAIL: got 0x%h, expected 0x%h", rdata, exp_d);
             end
-
-            while (busy)
-                @(posedge clk);
-
-            // Release SDRAM bus after controller has sampled data
-            @(negedge clk);
-
-            sdram_dq_oe = 1'b0;
-
         end
-
     endtask
 
-    // =========================================================
-    // MAIN TEST
-    // =========================================================
-
-    initial begin
-
-        // -----------------------------------------------------
-        // INITIAL VALUES
-        // -----------------------------------------------------
-
-        clk = 1'b0;
-        reset_n = 1'b0;
-
-        write_req = 1'b0;
-        read_req  = 1'b0;
-
-        address    = 8'd0;
-        write_data = 16'd0;
-
-        sdram_dq_reg = 16'd0;
-        sdram_dq_oe  = 1'b0;
-
-        active_row = 4'd0;
-
-        error_count = 0;
-        write_count = 0;
-        read_count  = 0;
-
-        // -----------------------------------------------------
-        // CLEAR MEMORY
-        // -----------------------------------------------------
-
-        for (i = 0; i < 256; i = i + 1)
-            memory[i] = 16'd0;
-
-        // -----------------------------------------------------
-        // HEADER
-        // -----------------------------------------------------
-
-        $display("");
-        $display("==========================================");
-        $display("        SDRAM CONTROLLER TEST");
-        $display("==========================================");
-        $display("");
-
-        // -----------------------------------------------------
-        // RESET
-        // -----------------------------------------------------
-
-        repeat (4)
-            @(posedge clk);
-
-        reset_n = 1'b1;
-
-        $display("[TEST] Reset released.");
-
-        // -----------------------------------------------------
-        // INITIALIZATION
-        // -----------------------------------------------------
-
-        while (busy)
-            @(posedge clk);
-
-        $display("[PASS] SDRAM initialization complete.");
-
-        // =====================================================
-        // TEST 1: WRITE
-        // =====================================================
-
-        $display("");
-        $display("==========================================");
-        $display("TEST 1: WRITE");
-        $display("==========================================");
-
-        do_write(8'd16, 16'd1234);
-        do_write(8'd32, 16'd5678);
-        do_write(8'd48, 16'd4321);
-
-        // =====================================================
-        // TEST 2: READ
-        // =====================================================
-
-        $display("");
-        $display("==========================================");
-        $display("TEST 2: READ");
-        $display("==========================================");
-
-        do_read(8'd16, 16'd1234);
-        do_read(8'd32, 16'd5678);
-        do_read(8'd48, 16'd4321);
-
-        // =====================================================
-        // TEST 3: REFRESH
-        // =====================================================
-
-        $display("");
-        $display("==========================================");
-        $display("TEST 3: REFRESH");
-        $display("==========================================");
-
-        repeat (15)
-            @(posedge clk);
-
-        $display("[PASS] Refresh operation completed.");
-
-        // =====================================================
-        // TEST 4: READ AFTER REFRESH
-        // =====================================================
-
-        $display("");
-        $display("==========================================");
-        $display("TEST 4: READ AFTER REFRESH");
-        $display("==========================================");
-
-        do_read(8'd16, 16'd1234);
-        do_read(8'd32, 16'd5678);
-        do_read(8'd48, 16'd4321);
-
-        // =====================================================
-        // FINAL SUMMARY
-        // =====================================================
-
-        $display("");
-        $display("==========================================");
-        $display("             TEST SUMMARY");
-        $display("==========================================");
-
-        $display("Total Writes : %0d", write_count);
-        $display("Total Reads  : %0d", read_count);
-        $display("Errors       : %0d", error_count);
-
-        if (error_count == 0) begin
-
-            $display("");
-            $display("==========================================");
-            $display("          *** TEST PASSED ***");
-            $display("==========================================");
-            $display("");
-
-        end
-        else begin
-
-            $display("");
-            $display("==========================================");
-            $display("          *** TEST FAILED ***");
-            $display("==========================================");
-            $display("");
-
-        end
-
-        #50;
-
-        $finish;
-
+    // ---------- print what the chip sees on every busy clock ----------
+    reg [31:0] sname;                  // state name as 4 characters
+    always @(*) begin
+        case (dut.state)
+            0: sname = "IDLE";  1: sname = "ACT ";  2: sname = "RD  ";
+            3: sname = "WR  ";  4: sname = "CAP ";  5: sname = "PRE ";
+            6: sname = "WAIT";  default: sname = "????";
+        endcase
     end
 
+    always @(posedge clk)
+        if (rst_n && dut.state !== 3'd0)
+            $display("%4d ns  state=%s  CS#RAS#CAS#WE#=%b%b%b%b  BA=%b  A=%2d  DQ=%h",
+                     $time, sname, cs_n, ras_n, cas_n, we_n, ba, a, dq);
+
+    // ---------- the test ----------
+    initial begin
+        $dumpfile("simple.vcd");
+        $dumpvars(0, tb_simple);
+
+        repeat (3) @(posedge clk);
+        @(negedge clk) rst_n = 1;       // release reset
+        repeat (2) @(posedge clk);
+
+        cpu_write(9'd100, 8'h3C);       // bank 0, row 6,  column 4
+        cpu_write(9'd300, 8'hA5);       // bank 1, row 2,  column 12
+        cpu_write(9'd101, 8'h11);       // bank 0, row 6,  column 5  (same row as 100)
+
+        cpu_read (9'd100, 8'h3C);
+        cpu_read (9'd300, 8'hA5);
+        cpu_read (9'd101, 8'h11);
+
+        $display("\n----------------------------------------");
+        if (errors == 0) $display("*** PASS: all reads matched ***");
+        else             $display("*** FAIL: %0d wrong reads ***", errors);
+        $finish;
+    end
+
+    // stop if something hangs
+    initial begin
+        #100000;
+        $display("*** TIMEOUT ***");
+        $finish;
+    end
+
+endmodule
+
+
+// ===========================================================
+// TINY SDRAM MODEL  (only for simulation)
+//   - remembers which row is open in each bank (ACTIVE)
+//   - WRITE stores the data wires into memory
+//   - READ puts the stored data on the wires CL clocks later
+// It does not check timing; it only behaves like the memory.
+// ===========================================================
+module sdram_mini #(
+    parameter CL = 2
+)(
+    input        clk,
+    input        cs_n, ras_n, cas_n, we_n,
+    input        ba,
+    input  [3:0] a,
+    inout  [7:0] dq
+);
+    reg [7:0] mem      [0:511];        // 512 words = 2 banks x 16 rows x 16 columns
+    reg [3:0] open_row [0:1];          // open row of each bank
+
+    wire [3:0] cmd = {cs_n, ras_n, cas_n, we_n};
+
+    reg        pending;                // a READ is waiting to put its data out
+    integer    wait_cnt;
+    reg  [7:0] rd_data;
+    reg        oe;                     // 1 = chip drives the data wires
+    reg  [7:0] dq_o;
+    assign dq = oe ? dq_o : 8'bz;
+
+    initial begin oe = 0; pending = 0; wait_cnt = 0; end
+
+    always @(posedge clk) begin
+        // data goes out CL-1 clocks after the READ edge,
+        // so the controller can take it at the CL-th edge
+        if (pending) begin
+            if (wait_cnt == 1) begin
+                dq_o <= rd_data; oe <= 1; pending = 0;
+            end else
+                wait_cnt = wait_cnt - 1;
+        end else
+            oe <= 0;
+
+        case (cmd)
+            4'b0011: open_row[ba] = a;                                   // ACTIVE: remember the row
+            4'b0101: begin                                               // READ: fetch the word
+                         rd_data  = mem[{ba, open_row[ba], a}];
+                         pending  = 1;
+                         wait_cnt = CL - 1;
+                     end
+            4'b0100: mem[{ba, open_row[ba], a}] = dq;                    // WRITE: store the word
+        endcase
+    end
 endmodule
